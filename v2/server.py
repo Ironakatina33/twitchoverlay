@@ -3,8 +3,25 @@ from pathlib import Path
 import json, secrets, threading, hmac, time, socket
 ROOT=Path(__file__).resolve().parent
 KEYFILE=ROOT/'.iron-key'
-if not KEYFILE.exists(): KEYFILE.write_text(secrets.token_urlsafe(24))
-KEY=KEYFILE.read_text().strip()
+try: KEY=KEYFILE.read_text().strip()
+except OSError: KEY=''
+if len(KEY)!=4 or not KEY.isascii() or not KEY.isdigit():
+    KEY=str(1000+secrets.randbelow(9000))
+    KEYFILE.write_text(KEY,encoding='utf-8')
+attempts={}
+auth_lock=threading.Lock()
+def authorize(ip,provided):
+    now=time.monotonic()
+    with auth_lock:
+        for addr,entry in list(attempts.items()):
+            if now>=entry[1]: attempts.pop(addr,None)
+        count,until=attempts.get(ip,(0,now+60))
+        if count>=5: return 429
+        if not hmac.compare_digest(provided.encode('utf-8'),KEY.encode('ascii')):
+            attempts[ip]=(count+1,until)
+            return 403
+        attempts.pop(ip,None)
+        return 200
 STATEFILE=ROOT/'.iron-state.json'
 state={'scene':'intro','game':'','clips':[],'channels':[],'clip':0,'event':None}
 try: state.update(json.loads(STATEFILE.read_text()))
@@ -27,7 +44,8 @@ class Handler(BaseHTTPRequestHandler):
         else: self.send_data({'error':'Not found'},code=404)
     def do_POST(self):
         if self.path!='/api/state': return self.send_data({},code=404)
-        if not hmac.compare_digest(self.headers.get('X-Iron-Key',''),KEY): return self.send_data({'error':'Unauthorized'},code=403)
+        auth=authorize(self.client_address[0],self.headers.get('X-Iron-Key',''))
+        if auth!=200: return self.send_data({'error':'Too many attempts' if auth==429 else 'Unauthorized'},code=auth)
         try:
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<=32768: raise ValueError()
@@ -47,7 +65,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,TypeError,KeyError): self.send_data({'error':'Invalid request'},code=400)
 if __name__=='__main__':
     print('IronControl — http://localhost:8765')
-    print('Clé de la régie : '+KEY)
+    print('Code PIN de la régie (4 chiffres) : '+KEY)
     try:
         s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.connect(('192.0.2.1',80));print('TV / mobile : http://'+s.getsockname()[0]+':8765');s.close()
     except OSError: pass
