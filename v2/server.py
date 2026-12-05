@@ -144,7 +144,23 @@ def twitch_refresh():
     user=helix('users',{'login':channel})['data'][0];uid=user['id']
     streams=helix('streams',{'user_id':uid})['data'];live=streams[0] if streams else {}
     clips=helix('clips',{'broadcaster_id':uid,'first':25})['data']
-    with lock:state['twitch']={'connected':True,'channel':channel,'id':uid,'live':bool(live),'viewers':live.get('viewer_count',0),'title':live.get('title',''),'game':live.get('game_name',''),'clips':[{'id':c['id'],'title':c['title'],'url':c['url'],'thumbnail':c.get('thumbnail_url','')} for c in clips]}
+    items=[{'id':c['id'],'title':c['title'],'url':c['url'],'thumbnail':c.get('thumbnail_url','')} for c in clips]
+    try:
+        for i in range(0,len(items),10):
+            group=items[i:i+10]
+            urls=helix('clips/downloads',{'editor_id':uid,'broadcaster_id':uid,'clip_id':[c['id'] for c in group]})['data']
+            mapped={x['clip_id']:x.get('landscape_download_url') for x in urls}
+            for c in group:
+                if mapped.get(c['id']):c['playback']=mapped[c['id']]
+    except Exception:pass
+    with lock: favs=[x.strip().lower() for x in state['channels'] if x.strip()][:30]
+    recommendations=[]
+    if favs:
+        try:
+            for x in helix('streams',{'user_login':favs,'first':30})['data']:
+                recommendations.append({'name':x['user_name'],'login':x['user_login'],'title':x['title'],'game':x['game_name'],'thumbnail':x['thumbnail_url'].replace('{width}','320').replace('{height}','180'),'viewers':x['viewer_count']})
+        except Exception:pass
+    with lock:state['twitch']={'connected':True,'channel':channel,'id':uid,'live':bool(live),'viewers':live.get('viewer_count',0),'title':live.get('title',''),'game':live.get('game_name',''),'clips':items,'recommended':recommendations,'eventsub':state.get('twitch',{}).get('eventsub',[])}
     return uid
 def twitch_loop():
     last_follows=None
@@ -158,7 +174,7 @@ def twitch_loop():
                     ids={x['user_id'] for x in followers['data']}
                     with lock:
                         state['twitch']['followers']=followers.get('total')
-                        if last_follows is not None:
+                        if last_follows is not None and 'channel.follow' not in state['twitch'].get('eventsub',[]):
                             for f in reversed(followers['data']):
                                 if f['user_id'] not in last_follows:event('Nouveau follow · '+f['user_name'],'follow')
                         last_follows=ids
@@ -169,6 +185,56 @@ def twitch_loop():
         except Exception:
             with lock:state['twitch']={'connected':False,'error':'Vérifie les identifiants Twitch et les autorisations.'}
         time.sleep(30)
+def eventsub_loop():
+    recent=[]
+    while True:
+        ws=None
+        try:
+            with config_lock: credentials=(config['clientId'],config['token'],config['channel'])
+            if not all(credentials):time.sleep(5);continue
+            uid=helix('users',{'login':credentials[2]})['data'][0]['id']
+            ws=WS('eventsub.wss.twitch.tv',443,'/ws',True)
+            welcome=ws.recv()
+            sid=welcome['payload']['session']['id']
+            ws.sk.settimeout(35)
+            specs=[('channel.follow','2',{'broadcaster_user_id':uid,'moderator_user_id':uid}),('channel.subscribe','1',{'broadcaster_user_id':uid}),('channel.subscription.message','1',{'broadcaster_user_id':uid}),('channel.subscription.gift','1',{'broadcaster_user_id':uid}),('channel.cheer','1',{'broadcaster_user_id':uid}),('channel.raid','1',{'to_broadcaster_user_id':uid}),('channel.channel_points_custom_reward_redemption.add','1',{'broadcaster_user_id':uid})]
+            active=[]
+            for kind,version,condition in specs:
+                try:
+                    helix('eventsub/subscriptions',body={'type':kind,'version':version,'condition':condition,'transport':{'method':'websocket','session_id':sid}})
+                    active.append(kind)
+                except Exception:pass
+            with lock:state.setdefault('twitch',{})['eventsub']=active
+            if not active:raise OSError('Aucun événement autorisé')
+            while True:
+                with config_lock:
+                    if credentials!=(config['clientId'],config['token'],config['channel']):break
+                msg=ws.recv();meta=msg.get('metadata',{});typ=meta.get('message_type')
+                if typ=='session_reconnect':
+                    target=urlsplit(msg['payload']['session']['reconnect_url'])
+                    if target.scheme!='wss' or target.hostname!='eventsub.wss.twitch.tv':raise OSError('URL EventSub inattendue')
+                    new=WS(target.hostname,443,target.path+('?' +target.query if target.query else ''),True)
+                    new.recv();new.sk.settimeout(35);ws.close();ws=new;continue
+                if typ=='revocation':
+                    with lock:
+                        state.setdefault('twitch',{})['eventsub']=[x for x in active if x!=meta.get('subscription_type')]
+                    continue
+                if typ!='notification':continue
+                mid=meta.get('message_id')
+                if mid in recent:continue
+                recent=(recent+[mid])[-200:]
+                e=msg['payload']['event'];kind=meta.get('subscription_type','')
+                name=e.get('user_name') or e.get('from_broadcaster_user_name') or 'Quelqu’un'
+                label={'channel.follow':'Nouveau follow','channel.subscribe':'Nouvel abonnement','channel.subscription.message':'Réabonnement','channel.subscription.gift':'Abonnements offerts','channel.cheer':'Bits','channel.raid':'Raid','channel.channel_points_custom_reward_redemption.add':'Récompense : '+str(e.get('reward',{}).get('title',''))}.get(kind,kind)
+                short={'channel.follow':'follow','channel.subscribe':'sub','channel.subscription.message':'sub','channel.subscription.gift':'sub','channel.raid':'raid','channel.cheer':'bits'}.get(kind,'reward')
+                with lock:event(label+' · '+name,short)
+        except Exception:pass
+        finally:
+            if ws:
+                try:ws.close()
+                except OSError:pass
+            with lock:state.setdefault('twitch',{})['eventsub']=[]
+        time.sleep(10)
 class Handler(BaseHTTPRequestHandler):
     def send_data(self,data,kind='application/json',code=200):
         if not isinstance(data,bytes): data=json.dumps(data,ensure_ascii=False).encode()
@@ -199,6 +265,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:return self.send_data(obs_action(p))
                 except Exception as exc:return self.send_data({'error':str(exc)[:200]},code=502)
             if self.path=='/api/config':
+                if self.client_address[0] not in ('127.0.0.1','::1'):return self.send_data({'error':'Configure les identifiants depuis le PC principal (localhost).'},code=403 if False else 400)
                 allowed={'obsPort','obsPassword','clientId','token','channel'}
                 if any(k not in allowed for k in p):raise ValueError()
                 if 'obsPort' in p and (type(p['obsPort'])!=int or not 1<=p['obsPort']<=65535):raise ValueError()
@@ -234,4 +301,5 @@ if __name__=='__main__':
     except OSError: pass
     print('Réseau privé uniquement. Ne pas ouvrir le port sur Internet.')
     threading.Thread(target=twitch_loop,daemon=True).start()
+    threading.Thread(target=eventsub_loop,daemon=True).start()
     ThreadingHTTPServer(('0.0.0.0',8765),Handler).serve_forever()
