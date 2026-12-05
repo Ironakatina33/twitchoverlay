@@ -2,6 +2,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 import json, secrets, threading, hmac, time, socket, hashlib, base64, struct, ssl
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 ROOT=Path(__file__).resolve().parent
 KEYFILE=ROOT/'.iron-key'
@@ -29,10 +30,55 @@ SCENES=('intro','chat','game','gamechat','react','pause','clips','end','black')
 TV_MODES=('auto','identity','game','clips','end','black')
 state={'scene':'intro','game':'','clips':[],'channels':[],'clip':0,'event':None,'tv':'auto','tvclip':0,'name':'IRONAKATINA','tagline':'Le signal t’appartient','accent':'#70acff','countdown':0,'alerts':True,'tvfx':True,'history':[],'twitch':{},'obs':{},'sceneMap':{},'mic':'','camera':'','clock':True,'autoClips':True}
 CONFIGFILE=ROOT/'.iron-integrations.json'
-config={'obsPort':4455,'obsPassword':'','clientId':'','token':'','channel':'ironakatina'}
+config={'obsPort':4455,'obsPassword':'','clientId':'','token':'','channel':'ironakatina','refreshToken':'','expiresAt':0}
 try: config.update(json.loads(CONFIGFILE.read_text()))
 except (OSError,ValueError): pass
 config_lock=threading.Lock()
+oauth_lock=threading.Lock()
+device={}
+SCOPES='moderator:read:followers channel:read:subscriptions bits:read channel:read:redemptions channel:manage:clips user:read:chat'
+def save_config():
+    tmp=CONFIGFILE.with_suffix('.tmp');tmp.write_text(json.dumps(config),encoding='utf-8');tmp.replace(CONFIGFILE)
+def oauth_request(path,params):
+    req=Request('https://id.twitch.tv/oauth2/'+path,data=urlencode(params).encode(),headers={'Content-Type':'application/x-www-form-urlencoded'})
+    try:
+        with urlopen(req,timeout=12) as res:return json.load(res)
+    except HTTPError as exc:
+        try:return json.load(exc)
+        except Exception:return {'message':'Autorisation Twitch refusée'}
+def twitch_device(p):
+    global device
+    with oauth_lock:
+        if p.get('action')=='start':
+            cid=str(p.get('clientId','')).strip()
+            if not cid or len(cid)>200:raise ValueError('Client ID requis')
+            result=oauth_request('device',{'client_id':cid,'scopes':SCOPES})
+            if 'device_code' not in result:raise ValueError(str(result.get('message','Impossible de démarrer Twitch'))[:200])
+            device={'clientId':cid,'channel':str(p.get('channel','ironakatina'))[:100],'code':result['device_code'],'until':time.monotonic()+int(result['expires_in']),'interval':max(5,int(result.get('interval',5))),'last':0}
+            return {'user_code':result['user_code'],'verification_uri':result['verification_uri'],'interval':device['interval']}
+        if p.get('action')!='check' or not device:raise ValueError('Lance une connexion Twitch')
+        if time.monotonic()>device['until']:device={};return {'status':'expired'}
+        if time.monotonic()-device['last']<device['interval']:return {'status':'pending'}
+        device['last']=time.monotonic()
+        result=oauth_request('token',{'client_id':device['clientId'],'scopes':SCOPES,'device_code':device['code'],'grant_type':'urn:ietf:params:oauth:grant-type:device_code'})
+        if 'access_token' not in result:
+            msg=str(result.get('message',''))
+            if 'pending' in msg or 'slow_down' in msg:
+                if 'slow_down' in msg:device['interval']+=5
+                return {'status':'pending','interval':device['interval']}
+            device={};return {'status':'error','message':msg[:200]}
+        with config_lock:
+            config.update({'clientId':device['clientId'],'channel':device['channel'],'token':result['access_token'],'refreshToken':result.get('refresh_token',''),'expiresAt':int(time.time())+int(result.get('expires_in',3600))});save_config()
+        device={};return {'status':'connected'}
+def refresh_token_if_needed():
+    with oauth_lock:
+        with config_lock:cid=config['clientId'];refresh=config.get('refreshToken','');expires=config.get('expiresAt',0)
+        if not refresh or not expires or expires-time.time()>120:return
+        result=oauth_request('token',{'client_id':cid,'grant_type':'refresh_token','refresh_token':refresh})
+        if 'access_token' not in result:raise ValueError('Reconnecte Twitch')
+        with config_lock:
+            if config.get('refreshToken')!=refresh:return
+            config.update({'token':result['access_token'],'refreshToken':result.get('refresh_token',refresh),'expiresAt':int(time.time())+int(result.get('expires_in',3600))});save_config()
 def lan_address():
     try:
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sk:
@@ -173,6 +219,7 @@ def twitch_loop():
         try:
             with config_lock:configured=bool(config['clientId'] and config['token'])
             if configured:
+                refresh_token_if_needed()
                 uid=twitch_refresh()
                 try:
                     followers=helix('channels/followers',{'broadcaster_id':uid,'first':10})
@@ -264,7 +311,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_data((ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
         else: self.send_data({'error':'Not found'},code=404)
     def do_POST(self):
-        if self.path not in ('/api/state','/api/obs','/api/config'): return self.send_data({},code=404)
+        if self.path not in ('/api/state','/api/obs','/api/config','/api/twitch/device'): return self.send_data({},code=404)
         auth=authorize(self.client_address[0],self.headers.get('X-Iron-Key',''))
         if auth!=200: return self.send_data({'error':'Too many attempts' if auth==429 else 'Unauthorized'},code=auth)
         try:
@@ -277,6 +324,10 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     with lock:state.setdefault('obs',{})['connected']=False
                     return self.send_data({'error':str(exc)[:200]},code=502)
+            if self.path=='/api/twitch/device':
+                if self.client_address[0] not in ('127.0.0.1','::1'):return self.send_data({'error':'Connecte Twitch depuis le PC principal.'},code=400)
+                try:return self.send_data(twitch_device(p))
+                except Exception as exc:return self.send_data({'error':str(exc)[:200]},code=400)
             if self.path=='/api/config':
                 if self.client_address[0] not in ('127.0.0.1','::1'):return self.send_data({'error':'Configure les identifiants depuis le PC principal (localhost).'},code=400)
                 allowed={'obsPort','obsPassword','clientId','token','channel'}
@@ -285,7 +336,8 @@ class Handler(BaseHTTPRequestHandler):
                 if any(not isinstance(v,str) or len(v)>1000 for k,v in p.items() if k!='obsPort'):raise ValueError()
                 with config_lock:
                     config.update(p)
-                    CONFIGFILE.write_text(json.dumps(config),encoding='utf-8')
+                    if 'token' in p or 'clientId' in p:config.update({'refreshToken':'','expiresAt':0})
+                    save_config()
                 return self.send_data({'ok':True})
             for k,v in p.items():
                 if k=='scene' and v in SCENES: continue
