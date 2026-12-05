@@ -40,7 +40,7 @@ def lan_address():
     except OSError: return 'localhost'
 def persist():
     tmp=STATEFILE.with_suffix('.tmp')
-    tmp.write_text(json.dumps(state,ensure_ascii=False),encoding='utf-8')
+    tmp.write_text(json.dumps({k:v for k,v in state.items() if k not in ('obs','twitch','event','messages')},ensure_ascii=False),encoding='utf-8')
     tmp.replace(STATEFILE)
 def event(text,kind='info'):
     item={'text':text[:300],'kind':kind,'time':int(time.time()*1000)}
@@ -49,6 +49,7 @@ def event(text,kind='info'):
 
 try: state.update(json.loads(STATEFILE.read_text()))
 except (OSError,ValueError): pass
+state['obs']={};state['twitch']={};state['event']=None
 lock=threading.Lock()
 # Minimal RFC6455 client, restricted to configured OBS loopback and Twitch official host.
 class WS:
@@ -124,7 +125,11 @@ def obs_action(p):
         result={'connected':True,'scenes':[x['sceneName'] for x in scenes.get('scenes',[])],'inputs':[x['inputName'] for x in inputs.get('inputs',[])],'current':scenes.get('currentProgramSceneName','')}
         with lock:state['obs']=result
         return result
-    if op=='scene':return obs_request('SetCurrentProgramScene',{'sceneName':str(p.get('name',''))[:200]})
+    if op=='scene':
+        name=str(p.get('name',''))[:200]
+        result=obs_request('SetCurrentProgramScene',{'sceneName':name})
+        with lock:state.setdefault('obs',{})['current']=name
+        return result
     if op=='mute':return obs_request('ToggleInputMute',{'inputName':str(p.get('name',''))[:200]})
     if op=='camera':
         name=str(p.get('name',''))[:200];scene=obs_request('GetCurrentProgramScene')['currentProgramSceneName']
@@ -197,7 +202,7 @@ def eventsub_loop():
             welcome=ws.recv()
             sid=welcome['payload']['session']['id']
             ws.sk.settimeout(35)
-            specs=[('channel.follow','2',{'broadcaster_user_id':uid,'moderator_user_id':uid}),('channel.subscribe','1',{'broadcaster_user_id':uid}),('channel.subscription.message','1',{'broadcaster_user_id':uid}),('channel.subscription.gift','1',{'broadcaster_user_id':uid}),('channel.cheer','1',{'broadcaster_user_id':uid}),('channel.raid','1',{'to_broadcaster_user_id':uid}),('channel.channel_points_custom_reward_redemption.add','1',{'broadcaster_user_id':uid})]
+            specs=[('channel.follow','2',{'broadcaster_user_id':uid,'moderator_user_id':uid}),('channel.subscribe','1',{'broadcaster_user_id':uid}),('channel.subscription.message','1',{'broadcaster_user_id':uid}),('channel.subscription.gift','1',{'broadcaster_user_id':uid}),('channel.cheer','1',{'broadcaster_user_id':uid}),('channel.raid','1',{'to_broadcaster_user_id':uid}),('channel.channel_points_custom_reward_redemption.add','1',{'broadcaster_user_id':uid}),('channel.chat.message','1',{'broadcaster_user_id':uid,'user_id':uid})]
             active=[]
             for kind,version,condition in specs:
                 try:
@@ -224,6 +229,10 @@ def eventsub_loop():
                 if mid in recent:continue
                 recent=(recent+[mid])[-200:]
                 e=msg['payload']['event'];kind=meta.get('subscription_type','')
+                if kind=='channel.chat.message':
+                    with lock:
+                        state['messages']=(state.get('messages',[])+[{'name':str(e.get('chatter_user_name',''))[:100],'text':str(e.get('message',{}).get('text',''))[:300]}])[-20:]
+                    continue
                 name=e.get('user_name') or e.get('from_broadcaster_user_name') or 'Quelqu’un'
                 label={'channel.follow':'Nouveau follow','channel.subscribe':'Nouvel abonnement','channel.subscription.message':'Réabonnement','channel.subscription.gift':'Abonnements offerts','channel.cheer':'Bits','channel.raid':'Raid','channel.channel_points_custom_reward_redemption.add':'Récompense : '+str(e.get('reward',{}).get('title',''))}.get(kind,kind)
                 short={'channel.follow':'follow','channel.subscribe':'sub','channel.subscription.message':'sub','channel.subscription.gift':'sub','channel.raid':'raid','channel.cheer':'bits'}.get(kind,'reward')
@@ -236,6 +245,8 @@ def eventsub_loop():
             with lock:state.setdefault('twitch',{})['eventsub']=[]
         time.sleep(10)
 class Handler(BaseHTTPRequestHandler):
+    def log_message(self,format,*args):
+        if self.path not in ('/api/state','/api/info'):super().log_message(format,*args)
     def send_data(self,data,kind='application/json',code=200):
         if not isinstance(data,bytes): data=json.dumps(data,ensure_ascii=False).encode()
         self.send_response(code)
@@ -263,9 +274,11 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(p,dict): raise ValueError()
             if self.path=='/api/obs':
                 try:return self.send_data(obs_action(p))
-                except Exception as exc:return self.send_data({'error':str(exc)[:200]},code=502)
+                except Exception as exc:
+                    with lock:state.setdefault('obs',{})['connected']=False
+                    return self.send_data({'error':str(exc)[:200]},code=502)
             if self.path=='/api/config':
-                if self.client_address[0] not in ('127.0.0.1','::1'):return self.send_data({'error':'Configure les identifiants depuis le PC principal (localhost).'},code=403 if False else 400)
+                if self.client_address[0] not in ('127.0.0.1','::1'):return self.send_data({'error':'Configure les identifiants depuis le PC principal (localhost).'},code=400)
                 allowed={'obsPort','obsPassword','clientId','token','channel'}
                 if any(k not in allowed for k in p):raise ValueError()
                 if 'obsPort' in p and (type(p['obsPort'])!=int or not 1<=p['obsPort']<=65535):raise ValueError()
