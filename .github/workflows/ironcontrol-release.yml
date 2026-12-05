@@ -1,0 +1,22 @@
+name: IronControl Windows release
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pyinstaller
+      - name: Build Windows launcher
+        run: python -m PyInstaller --clean --onefile --name IronControl --add-data "v2/index.html;." --add-data "v2/server.py;." --add-data "v2/update.py;." v2/launcher.py
+      - name: Publish preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release create ironcontrol-v2-preview.${{ github.run_number }} dist/IronControl.exe --title "IronControl 2.0 Preview ${{ github.run_number }}" --prerelease --target "${{ github.sha }}" --notes "Version locale de test. Synchronisation LAN et mises à jour au démarrage. Twitch et OBS ne sont pas encore connectés. Ne pas exposer le port 8765 sur Internet."
