@@ -1,0 +1,61 @@
+name: IronControl checks
+on:
+  push:
+    paths:
+      - 'v2/**'
+      - '.github/workflows/ironcontrol-check.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Python syntax
+        run: python -m py_compile v2/server.py v2/update.py v2/launcher.py
+      - name: JavaScript syntax
+        run: |
+          python -c "from pathlib import Path; h=Path('v2/index.html').read_text(); Path('/tmp/iron.js').write_text(h.split('<script>',1)[1].split('</script>',1)[0])"
+          node --check /tmp/iron.js
+      - name: Local server smoke test
+        shell: bash
+        run: |
+          TMP=$(mktemp -d)
+          cp v2/server.py v2/index.html "$TMP/"
+          printf '4826' > "$TMP/.iron-key"
+          python "$TMP/server.py" > "$TMP/log" 2>&1 &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true; cat "$TMP/log"; rm -rf "$TMP"' EXIT
+          for i in {1..20}; do curl -fsS http://127.0.0.1:8765/api/state >/dev/null && break; sleep 1; done
+          python - <<'PY'
+          import json, urllib.request, urllib.error
+          base = 'http://127.0.0.1:8765'
+          def post(data, key):
+              req=urllib.request.Request(base+'/api/state',data=json.dumps(data).encode(),headers={'Content-Type':'application/json','X-Iron-Key':key})
+              with urllib.request.urlopen(req) as r: return json.load(r)
+          with urllib.request.urlopen(base+'/api/state') as r:
+              state=json.load(r)
+              assert state['scene']=='intro' and state['tv']=='auto'
+          try:
+              post({'scene':'game'},'0000')
+              raise AssertionError('Bad PIN accepted')
+          except urllib.error.HTTPError as e:
+              assert e.code==403
+          s=post({'scene':'game','tv':'identity'},'4826')
+          assert s['scene']=='game' and s['tv']=='identity'
+          s=post({'tv':'black'},'4826')
+          assert s['scene']=='game' and s['tv']=='black'
+          s=post({'event':{'text':'Test','kind':'follow'}},'4826')
+          assert s['history'][-1]['text']=='Test'
+          s=post({'name':'Test studio','accent':'#70acff'},'4826')
+          assert s['name']=='Test studio'
+          with urllib.request.urlopen(base+'/?view=remote') as r:
+              assert b'IRON / SIGNAL' in r.read()
+          with urllib.request.urlopen(base+'/api/info') as r:
+              assert json.load(r)['version']=='2.6'
+          print('API smoke checks passed')
+          PY
