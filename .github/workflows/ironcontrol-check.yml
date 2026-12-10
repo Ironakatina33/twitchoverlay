@@ -56,6 +56,6 @@ jobs:
           with urllib.request.urlopen(base+'/?view=remote') as r:
               assert b'IRON / SIGNAL' in r.read()
           with urllib.request.urlopen(base+'/api/info') as r:
-              assert json.load(r)['version']=='2.6'
+              assert json.load(r)['version']=='2.7'
           print('API smoke checks passed')
           PY

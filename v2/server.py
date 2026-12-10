@@ -140,7 +140,7 @@ class WS:
             if op==10:continue
             parts.append(data)
             if a&128:return json.loads(b''.join(parts))
-def obs_request(kind,data=None):
+def obs_connect():
     with config_lock: port=config['obsPort'];password=config['obsPassword']
     ws=WS('127.0.0.1',port)
     try:
@@ -153,29 +153,77 @@ def obs_request(kind,data=None):
             ident['authentication']=base64.b64encode(hashlib.sha256((secret+auth['challenge']).encode()).digest()).decode()
         ws.send({'op':1,'d':ident})
         if ws.recv().get('op')!=2:raise OSError('Authentification OBS refusée')
-        rid=secrets.token_hex(8)
-        ws.send({'op':6,'d':{'requestType':kind,'requestId':rid,'requestData':data or {}}})
-        for _ in range(20):
-            msg=ws.recv()
-            if msg.get('op')==7 and msg['d'].get('requestId')==rid:
-                d=msg['d']
-                if not d['requestStatus']['result']:raise OSError(d['requestStatus'].get('comment','Commande OBS refusée'))
-                return d.get('responseData',{})
-        raise OSError('Pas de réponse OBS')
+        return ws
+    except Exception:
+        ws.close()
+        raise
+
+def obs_call(ws,kind,data=None):
+    rid=secrets.token_hex(8)
+    ws.send({'op':6,'d':{'requestType':kind,'requestId':rid,'requestData':data or {}}})
+    for _ in range(20):
+        msg=ws.recv()
+        if msg.get('op')==7 and msg['d'].get('requestId')==rid:
+            d=msg['d']
+            if not d['requestStatus']['result']:raise OSError(d['requestStatus'].get('comment','Commande OBS refusée'))
+            return d.get('responseData',{})
+    raise OSError('Pas de réponse OBS')
+
+def obs_request(kind,data=None):
+    ws=obs_connect()
+    try:
+        return obs_call(ws,kind,data)
     finally: ws.close()
+def obs_snapshot(ws):
+    scenes=obs_call(ws,'GetSceneList')
+    current=scenes['currentProgramSceneName']
+    preview=scenes.get('currentPreviewSceneName') or ''
+    items={}
+    for scene in dict.fromkeys(filter(None,(current,preview))):
+        rows=obs_call(ws,'GetSceneItemList',{'sceneName':scene})['sceneItems']
+        items[scene]=[{'id':row['sceneItemId'],'name':row['sourceName'],'visible':row['sceneItemEnabled']} for row in reversed(rows)]
+    inputs=obs_call(ws,'GetInputList')['inputs']
+    return {'connected':True,'current':current,'preview':preview,'items':items,
+            'scenes':[row['sceneName'] for row in scenes['scenes']],
+            'inputs':[row['inputName'] for row in inputs]}
+
+def obs_monitor():
+    while True:
+        ws=None
+        try:
+            with config_lock: connection=(config['obsPort'],config['obsPassword'])
+            ws=obs_connect()
+            while True:
+                result=obs_snapshot(ws)
+                with lock: state['obs']=result
+                time.sleep(.65)
+                with config_lock:
+                    if connection!=(config['obsPort'],config['obsPassword']): break
+        except (OSError,ValueError,KeyError):
+            with lock: state['obs']={'connected':False}
+            time.sleep(2)
+        finally:
+            if ws: ws.close()
+
 def obs_action(p):
     op=p.get('action')
     if op=='inspect':
-        scenes=obs_request('GetSceneList')
-        inputs=obs_request('GetInputList')
-        result={'connected':True,'scenes':[x['sceneName'] for x in scenes.get('scenes',[])],'inputs':[x['inputName'] for x in inputs.get('inputs',[])],'current':scenes.get('currentProgramSceneName','')}
-        with lock:state['obs']=result
-        return result
+        ws=obs_connect()
+        try: return obs_snapshot(ws)
+        finally: ws.close()
+    if op=='preview':
+        return obs_request('SetCurrentPreviewScene',{'sceneName':p['name']})
+    if op=='transition':
+        # Refuse a stale take when another operator has changed the preview.
+        if obs_request('GetCurrentPreviewScene')['currentPreviewSceneName']!=p['name']:
+            raise ValueError('La prévisualisation a changé. Vérifie la scène avant la transition.')
+        return obs_request('TriggerStudioModeTransition')
+    if op=='visibility':
+        if type(p.get('id')) is not int or type(p.get('visible')) is not bool or not isinstance(p.get('scene'),str):
+            raise ValueError('Source incorrecte')
+        return obs_request('SetSceneItemEnabled',{'sceneName':p['scene'],'sceneItemId':p['id'],'sceneItemEnabled':p['visible']})
     if op=='scene':
-        name=str(p.get('name',''))[:200]
-        result=obs_request('SetCurrentProgramScene',{'sceneName':name})
-        with lock:state.setdefault('obs',{})['current']=name
-        return result
+        return obs_request('SetCurrentProgramScene',{'sceneName':p['name']})
     if op=='mute':return obs_request('ToggleInputMute',{'inputName':str(p.get('name',''))[:200]})
     if op=='camera':
         name=str(p.get('name',''))[:200];scene=obs_request('GetCurrentProgramScene')['currentProgramSceneName']
@@ -304,7 +352,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path=self.path.split('?')[0]
         if path=='/api/info':
-            self.send_data({'address':'http://'+lan_address()+':8765','version':'2.6'})
+            self.send_data({'address':'http://'+lan_address()+':8765','version':'2.7'})
         elif path=='/api/state':
             with lock: self.send_data(state)
         elif path in ('/','/index.html'):
@@ -320,9 +368,13 @@ class Handler(BaseHTTPRequestHandler):
             p=json.loads(self.rfile.read(n))
             if not isinstance(p,dict): raise ValueError()
             if self.path=='/api/obs':
-                try:return self.send_data(obs_action(p))
+                try:
+                    result=obs_action(p)
+                    if p.get('snapshot') is True:
+                        result=obs_action({'action':'inspect'})
+                        with lock: state['obs']=result
+                    return self.send_data(result)
                 except Exception as exc:
-                    with lock:state.setdefault('obs',{})['connected']=False
                     return self.send_data({'error':str(exc)[:200]},code=502)
             if self.path=='/api/twitch/device':
                 if self.client_address[0] not in ('127.0.0.1','::1'):return self.send_data({'error':'Connecte Twitch depuis le PC principal.'},code=400)
@@ -365,6 +417,7 @@ if __name__=='__main__':
         s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.connect(('192.0.2.1',80));print('TV / mobile : http://'+s.getsockname()[0]+':8765');s.close()
     except OSError: pass
     print('Réseau privé uniquement. Ne pas ouvrir le port sur Internet.')
+    threading.Thread(target=obs_monitor,daemon=True).start()
     threading.Thread(target=twitch_loop,daemon=True).start()
     threading.Thread(target=eventsub_loop,daemon=True).start()
     ThreadingHTTPServer(('0.0.0.0',8765),Handler).serve_forever()
