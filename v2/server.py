@@ -54,15 +54,16 @@ def twitch_device(p):
         if p.get('action')=='start':
             cid=str(p.get('clientId','')).strip()
             if not cid or len(cid)>200:raise ValueError('Client ID requis')
-            result=oauth_request('device',{'client_id':cid,'scopes':SCOPES})
+            scopes=SCOPES+(' user:write:chat' if p.get('writeChat') is True else '')
+            result=oauth_request('device',{'client_id':cid,'scopes':scopes})
             if 'device_code' not in result:raise ValueError(str(result.get('message','Impossible de démarrer Twitch'))[:200])
-            device={'clientId':cid,'channel':str(p.get('channel','ironakatina'))[:100],'code':result['device_code'],'until':time.monotonic()+int(result['expires_in']),'interval':max(5,int(result.get('interval',5))),'last':0}
+            device={'scopes':scopes,'clientId':cid,'channel':str(p.get('channel','ironakatina'))[:100],'code':result['device_code'],'until':time.monotonic()+int(result['expires_in']),'interval':max(5,int(result.get('interval',5))),'last':0}
             return {'user_code':result['user_code'],'verification_uri':result['verification_uri'],'interval':device['interval']}
         if p.get('action')!='check' or not device:raise ValueError('Lance une connexion Twitch')
         if time.monotonic()>device['until']:device={};return {'status':'expired'}
         if time.monotonic()-device['last']<device['interval']:return {'status':'pending'}
         device['last']=time.monotonic()
-        result=oauth_request('token',{'client_id':device['clientId'],'scopes':SCOPES,'device_code':device['code'],'grant_type':'urn:ietf:params:oauth:grant-type:device_code'})
+        result=oauth_request('token',{'client_id':device['clientId'],'scopes':device['scopes'],'device_code':device['code'],'grant_type':'urn:ietf:params:oauth:grant-type:device_code'})
         if 'access_token' not in result:
             msg=str(result.get('message',''))
             if 'pending' in msg or 'slow_down' in msg:
@@ -88,7 +89,7 @@ def lan_address():
     except OSError: return 'localhost'
 def persist():
     tmp=STATEFILE.with_suffix('.tmp')
-    tmp.write_text(json.dumps({k:v for k,v in state.items() if k not in ('obs','twitch','event','messages','vote','spotlight')},ensure_ascii=False),encoding='utf-8')
+    tmp.write_text(json.dumps({k:v for k,v in state.items() if k not in ('obs','twitch','event','messages','vote','spotlight','arcade')},ensure_ascii=False),encoding='utf-8')
     tmp.replace(STATEFILE)
 def event(text,kind='info'):
     item={'text':text[:300],'kind':kind,'time':int(time.time()*1000)}
@@ -99,7 +100,7 @@ try: state.update(json.loads(STATEFILE.read_text(encoding='utf-8')))
 except (OSError,ValueError): pass
 state['obs']={};state['twitch']={};state['event']=None
 lock=threading.Lock()
-state.update(messages=[],vote=None,spotlight=None)
+state.update(messages=[],vote=None,spotlight=None,arcade=None)
 state.setdefault("markers",[])
 state.setdefault('tvChat',True)
 state.setdefault('autoScenes',True)
@@ -152,6 +153,120 @@ def sample_stream(live,channel):
     session['trend']=(session['trend']+[viewers])[-60:]
     persist()
 
+# Round secrets and per-player cooldowns stay on the PC.
+round_answer=None
+round_players={}
+round_last_play={}
+ARCADE_WORDS=('manette','donjon','potion','bouclier','portail','dragon','console','arcade','inventaire','victoire','diamant','cristal','armure','taverne','planete','niveau','coffre','etoile','avatar','pixel')
+GAME_TITLES={'number':'Nombre mystère','word':'Lettres mêlées','boss':'Boss du chat'}
+
+def finish_round(result):
+    game=state['arcade']
+    game.update(open=False,result=result,finished=int(time.time()*1000))
+
+def expire_round():
+    game=state['arcade']
+    if game and game['open'] and time.time()*1000>=game['ends']:
+        answer=' La réponse était '+str(round_answer)+'.' if game['kind']!='boss' else ' Le boss conserve '+str(game['hp'])+' PV.'
+        finish_round('Temps écoulé.'+answer)
+
+def start_round(kind,practice):
+    global round_answer
+    if kind not in GAME_TITLES:raise ValueError('Jeu inconnu.')
+    expire_round()
+    if state['arcade'] and state['arcade']['open']:raise ValueError('Termine la manche en cours.')
+    if not practice and 'channel.chat.message' not in state['twitch'].get('eventsub',[]):
+        raise ValueError('Connecte le chat Twitch ou lance un essai local.')
+    round_players.clear()
+    round_last_play.clear()
+    game={'id':secrets.token_hex(8),'kind':kind,'title':GAME_TITLES[kind],'practice':practice,'open':True,
+          'ends':int(time.time()*1000)+90000,'players':0,'top':[],'last':'','result':'','announcement':''}
+    if kind=='number':
+        round_answer=1+secrets.randbelow(100)
+        game.update(low=1,high=100,rule='Devine le nombre avec !nombre 42.')
+    elif kind=='word':
+        round_answer=secrets.choice(ARCADE_WORDS)
+        letters=list(round_answer)
+        while ''.join(letters)==round_answer:secrets.SystemRandom().shuffle(letters)
+        game.update(letters=' '.join(letters).upper(),rule='Remets les lettres dans l’ordre avec !mot suivi de ta réponse.')
+    else:
+        round_answer=None
+        game.update(hp=100,rule='Tape !attaque pour frapper le boss. Une attaque toutes les 4 secondes par joueur.')
+    state['arcade']=game
+
+def play_round(text,user,name,practice=False):
+    expire_round()
+    g=state['arcade']
+    if not g or not g['open'] or practice!=g['practice'] or not user:return False
+    parts=text.strip().casefold().split()
+    if not parts:return
+    now=time.monotonic()
+    if now-round_last_play.get(user,-100)<(4 if g['kind']=='boss' else 1):return
+    points=0
+    if g['kind']=='number':
+        if len(parts)!=2 or parts[0]!='!nombre' or not re.fullmatch('[0-9]{1,3}',parts[1]):return
+        n=int(parts[1])
+        if not g['low']<=n<=g['high']:return
+        if n==round_answer:
+            points=10
+            finish_round(name+' a trouvé le nombre '+str(n)+' !')
+        elif n<round_answer:g['low']=n+1
+        else:g['high']=n-1
+        g['last']=name+' propose '+str(n)
+    elif g['kind']=='word':
+        if len(parts)!=2 or parts[0]!='!mot' or not parts[1].isalpha():return
+        if ''.join(words(parts[1]))==round_answer:
+            points=10
+            finish_round(name+' a trouvé « '+round_answer+' » !')
+        g['last']=name+' a proposé un mot'
+    else:
+        if parts!=['!attaque']:return
+        points=min(g['hp'],8+secrets.randbelow(8))
+        g['hp']-=points
+        g['last']=name+' inflige '+str(points)+' dégâts'
+        if not g['hp']:finish_round('Victoire du chat ! '+name+' porte le dernier coup.')
+    round_last_play[user]=now
+    entry=round_players.setdefault(user,{'name':name,'points':0})
+    entry['points']+=points
+    g['players']=len(round_players)
+    g['top']=sorted((p.copy() for p in round_players.values() if p['points']),key=lambda p:-p['points'])[:3]
+    return True
+
+def game_action(p):
+    expire_round()
+    if p.get('action')=='start':
+        start_round(p.get('kind'),p.get('practice') is True)
+        return
+    g=state['arcade']
+    if not g or p.get('id')!=g['id']:raise ValueError('Cette manche est terminée.')
+    if p.get('action')=='try' and g['open'] and g['practice']:
+        if not play_round(str(p.get('text',''))[:100],'local','Régie',True):
+            raise ValueError('Vérifie la commande, la fourchette ou le délai entre deux essais.')
+    elif p.get('action')=='end' and g['open']:
+        finish_round('Manche arrêtée par la régie.'+(' Réponse : '+str(round_answer) if round_answer else ''))
+    elif p.get('action')=='clear' and not g['open']:state['arcade']=None
+    else:raise ValueError('Commande indisponible.')
+
+def announce_game(round_id):
+    with lock:
+        expire_round()
+        g=state['arcade']
+        if not g or g['id']!=round_id or not g['open'] or g['practice']:raise ValueError('Sélectionne une manche Twitch en cours.')
+        uid=state['twitch'].get('id')
+        if not uid:raise ValueError('Connecte la chaîne Twitch.')
+        if g['announcement'] in ('pending','sent'):raise ValueError('Annonce déjà demandée.')
+        g['announcement']='pending'
+        prompt={'number':'De 1 à 100.','word':g.get('letters',''),'boss':'100 PV.'}[g['kind']]
+        message=g['title']+' · '+prompt+' '+g['rule']
+    try:
+        data=helix('chat/messages',body={'broadcaster_id':uid,'sender_id':uid,'message':message})
+        if not any(row.get('is_sent') for row in data.get('data',[])):raise ValueError('Twitch a refusé le message.')
+    except Exception as exc:
+        with lock:g['announcement']='error'
+        raise ValueError('Annonce refusée ou non confirmée. Vérifie le chat et l’autorisation d’écriture dans Connexions.') from exc
+    with lock:g['announcement']='sent'
+
+
 def chat_message(e,mid):
     global last_applause
     text=str(e.get('message',{}).get('text',''))[:300]
@@ -164,6 +279,7 @@ def chat_message(e,mid):
         event('GG de '+message['name']+' !','applause')
     vote=state['vote']
     user=e.get('chatter_user_id')
+    play_round(text,user,message['name'])
     if vote and vote['open'] and user and text.strip() in ('1','2'):
         choice=int(text.strip())-1
         if user in voters:vote['counts'][voters[user]]-=1
@@ -473,14 +589,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path=self.path.split('?')[0]
         if path=='/api/info':
-            self.send_data({'address':'http://'+lan_address()+':8765','version':'3.1.1'})
+            self.send_data({'address':'http://'+lan_address()+':8765','version':'3.2.0'})
         elif path=='/api/state':
-            with lock: self.send_data(state)
+            with lock:
+                expire_round()
+                self.send_data(state)
         elif path in ('/','/index.html'):
             self.send_data((ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
         else: self.send_data({'error':'Not found'},code=404)
     def do_POST(self):
-        if self.path not in ('/api/state','/api/obs','/api/config','/api/twitch/device','/api/audience'): return self.send_data({},code=404)
+        if self.path not in ('/api/state','/api/obs','/api/config','/api/twitch/device','/api/audience','/api/games'): return self.send_data({},code=404)
         auth=authorize(self.client_address[0],self.headers.get('X-Iron-Key',''))
         if auth!=200: return self.send_data({'error':'Too many attempts' if auth==429 else 'Unauthorized'},code=auth)
         try:
@@ -488,6 +606,13 @@ class Handler(BaseHTTPRequestHandler):
             if not 0<n<=32768: raise ValueError()
             p=json.loads(self.rfile.read(n))
             if not isinstance(p,dict): raise ValueError()
+            if self.path=='/api/games':
+                try:
+                    if p.get('action')=='announce':announce_game(p.get('id'))
+                    else:
+                        with lock:game_action(p)
+                    return self.send_data({'ok':True})
+                except ValueError as exc:return self.send_data({'error':str(exc)},code=400)
             if self.path=='/api/audience':
                 with lock: result=audience_action(p)
                 return self.send_data(result)

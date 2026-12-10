@@ -1,6 +1,8 @@
-Téléchargez **IronControl.exe** sur le PC de stream ou relancez votre installation pour la mettre à jour.
+Trois mini-jeux pour le chat, disponibles dans **Public & stats → Jeux du chat** sur PC et téléphone.
+- **Boss du chat** — tapez `!attaque` pour faire tomber ensemble les 100 PV du boss.
+- **Nombre mystère** — proposez un nombre avec `!nombre 42`. La fourchette se resserre à chaque proposition valide.
+- **Lettres mêlées** — trouvez le mot mélangé avec `!mot réponse`.
 
-- La régie propose une surface claire, un mode sombre mémorisé par appareil et un pupitre de scènes contrasté. Sur téléphone, les scènes arrivent en premier et la navigation reste accessible en bas.
-- Les écrans d’introduction, de pause, de fin et de décor TV partagent un nouvel habillage. Le gameplay conserve la transparence de la source navigateur.
-- Dans **Régie live → Repères de montage**, marquez les temps forts et exportez-les en texte. Les 250 derniers repères restent sur le PC. Pendant un live détecté, le repère indique la position depuis le début de la diffusion. Hors live, il indique l’heure locale.
-- Dans **Public & stats**, épinglez un message du chat sur la TV pendant 30 secondes ou retirez-le immédiatement.
+Chaque manche dure jusqu’à 90 secondes. Les consignes, le chrono et les résultats apparaissent sur la TV et l’overlay OBS lorsque leurs effets sont activés. Un essai local permet de répéter sur la TV sans publier sur Twitch.
+
+La connexion au chat existante suffit pour recevoir les commandes. Pour publier les règles depuis le compte de la chaîne, cochez l’autorisation d’écriture dans Connexions et reconnectez Twitch. Le bouton d’annonce envoie les règles à votre demande.

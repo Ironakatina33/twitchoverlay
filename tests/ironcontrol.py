@@ -40,3 +40,55 @@ with tempfile.TemporaryDirectory() as tmp:
     assert state['markers'][-1]['offset'] is None
     restored=runpy.run_path(str(path))
     assert restored['state']['markers']==state['markers']
+
+    # Exercise the same chat and operator paths used by EventSub and the remote.
+    start=api['start_round']
+    controls=api['game_action']
+    chat=api['chat_message']
+    state['twitch']['eventsub']=['channel.chat.message']
+    start('number',False)
+    game=state['arcade']
+    answer=chat.__globals__['round_answer']
+    if answer>1:
+        chat({'chatter_user_name':'A','chatter_user_id':'a','message':{'text':'!nombre 1'}},'n1')
+        assert game['low']==2
+    chat({'chatter_user_name':'B','chatter_user_id':'b','message':{'text':'!nombre '+str(answer)}},'n2')
+    assert not game['open'] and game['top']==[{'name':'B','points':10}]
+    start('word',True)
+    game=state['arcade']
+    word=chat.__globals__['round_answer']
+    assert game['letters'].replace(' ','').lower()!=word
+    chat({'chatter_user_name':'B','chatter_user_id':'b','message':{'text':'!mot '+word}},'w1')
+    assert game['open'] and not game['players']
+    controls({'action':'try','text':'!mot '+word.upper(),'id':game['id']})
+    assert not game['open'] and game['players']==1
+    start('boss',False)
+    game=state['arcade']
+    attack={'chatter_user_name':'A','chatter_user_id':'a','message':{'text':'!attaque'}}
+    chat(attack,'b1')
+    hp=game['hp']
+    chat(attack,'b2')
+    assert hp==game['hp'] and hp<100
+    for i in range(20):
+        chat(dict(attack,chatter_user_id=str(i)),'boss'+str(i))
+    assert game['hp']==0 and not game['open']
+    start('word',False)
+    game=state['arcade']
+    game['ends']=0
+    api['expire_round']()
+    assert not game['open'] and 'Temps écoulé' in game['result']
+    controls({'action':'clear','id':game['id']})
+    assert state['arcade'] is None
+    start('number',False)
+    state['twitch']['id']='123'
+    game=state['arcade']
+    calls=[]
+    def mock_helix(path,body):
+        calls.append((path,body))
+        return {'data':[{'is_sent':True}]}
+    api['announce_game'].__globals__['helix']=mock_helix
+    api['announce_game'](game['id'])
+    assert game['announcement']=='sent' and calls[0][1]['sender_id']=='123'
+    try:api['announce_game'](game['id'])
+    except ValueError:pass
+    assert len(calls)==1
