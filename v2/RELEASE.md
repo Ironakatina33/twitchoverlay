@@ -1,8 +1,6 @@
-Téléchargez **IronControl.exe** et lancez-le sur le PC qui exécute OBS. Une installation existante récupère la mise à jour au prochain lancement. Le code à quatre chiffres et les adresses du réseau local apparaissent dans la console.
+Téléchargez **IronControl.exe** sur le PC de stream ou relancez votre installation pour la mettre à jour.
 
-- **Régie et OBS** — associations automatiques français/anglais, priorité aux associations manuelles, préparation des scènes en mode Studio et visibilité des sources.
-- **Public & stats** — audience actuelle, pic et moyenne des relevés, historique visuel, followers et nombre de messages reçus pendant la session observée.
-- **Vote du chat** — posez une question depuis la régie ou le téléphone. Les spectateurs répondent 1 ou 2. La TV affiche les scores et le résultat.
-- **TV** — bulles de discussion désactivables, test local et effets pour les événements Twitch.
-
-Pour recevoir le chat, connectez le compte du diffuseur dans Connexions. Pour OBS, activez son serveur WebSocket et configurez le mot de passe depuis le PC principal.
+- La régie propose une surface claire, un mode sombre mémorisé par appareil et un pupitre de scènes contrasté. Sur téléphone, les scènes arrivent en premier et la navigation reste accessible en bas.
+- Les écrans d’introduction, de pause, de fin et de décor TV partagent un nouvel habillage. Le gameplay conserve la transparence de la source navigateur.
+- Dans **Régie live → Repères de montage**, marquez les temps forts et exportez-les en texte. Les 250 derniers repères restent sur le PC. Pendant un live détecté, le repère indique la position depuis le début de la diffusion. Hors live, il indique l’heure locale.
+- Dans **Public & stats**, épinglez un message du chat sur la TV pendant 30 secondes ou retirez-le immédiatement.

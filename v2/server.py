@@ -1,5 +1,6 @@
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
+from datetime import datetime
 import re, unicodedata
 import json, secrets, threading, hmac, time, socket, hashlib, base64, struct, ssl
 from urllib.request import Request, urlopen
@@ -87,7 +88,7 @@ def lan_address():
     except OSError: return 'localhost'
 def persist():
     tmp=STATEFILE.with_suffix('.tmp')
-    tmp.write_text(json.dumps({k:v for k,v in state.items() if k not in ('obs','twitch','event','messages','vote')},ensure_ascii=False),encoding='utf-8')
+    tmp.write_text(json.dumps({k:v for k,v in state.items() if k not in ('obs','twitch','event','messages','vote','spotlight')},ensure_ascii=False),encoding='utf-8')
     tmp.replace(STATEFILE)
 def event(text,kind='info'):
     item={'text':text[:300],'kind':kind,'time':int(time.time()*1000)}
@@ -98,7 +99,8 @@ try: state.update(json.loads(STATEFILE.read_text()))
 except (OSError,ValueError): pass
 state['obs']={};state['twitch']={};state['event']=None
 lock=threading.Lock()
-state.update(messages=[],vote=None)
+state.update(messages=[],vote=None,spotlight=None)
+state.setdefault("markers",[])
 state.setdefault('tvChat',True)
 state.setdefault('autoScenes',True)
 voters={}
@@ -170,7 +172,25 @@ def chat_message(e,mid):
 
 def audience_action(p):
     op=p.get('action')
-    if op=='open':
+    if op=='marker':
+        label=p.get('label','')
+        if not isinstance(label,str) or len(label)>120:raise ValueError()
+        now=time.time()
+        session=state.get('session') or {}
+        offset=None
+        if session.get('start') and state['twitch'].get('live'):
+            start=datetime.fromisoformat(session['start'].replace('Z','+00:00')).timestamp()
+            offset=max(0,int(now-start))
+        state['markers']=(state['markers']+[{'label':label.strip() or 'Moment à revoir','scene':state['scene'],
+                          'time':int(now*1000),'offset':offset}])[-250:]
+        persist()
+    elif op=='spotlight':
+        msg=next((m for m in reversed(state['messages']) if m.get('id')==p.get('id')),None)
+        if not msg: raise ValueError('Message expiré')
+        state['spotlight']={'name':msg['name'],'text':msg['text'],'until':int(time.time()*1000)+30000}
+    elif op=='unpin':
+        state['spotlight']=None
+    elif op=='open':
         if state['vote'] and state['vote']['open']:raise ValueError()
         fields=[p.get(k) for k in ('question','a','b')]
         if any(not isinstance(v,str) or not v.strip() or len(v)>100 for v in fields):raise ValueError()
@@ -453,7 +473,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path=self.path.split('?')[0]
         if path=='/api/info':
-            self.send_data({'address':'http://'+lan_address()+':8765','version':'3.0.0'})
+            self.send_data({'address':'http://'+lan_address()+':8765','version':'3.1.0'})
         elif path=='/api/state':
             with lock: self.send_data(state)
         elif path in ('/','/index.html'):

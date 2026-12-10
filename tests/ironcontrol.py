@@ -29,3 +29,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert state['vote']['counts'] == [0,1]
     api['audience_action']({'action':'clear'})
     assert state['vote'] is None
+    api['audience_action']({'action':'spotlight','id':'4'})
+    assert state['spotlight']['text']=='1'
+    api['audience_action']({'action':'unpin'})
+    assert state['spotlight'] is None
+    api['audience_action']({'action':'marker','label':'Boss final'})
+    assert state['markers'][-1]['offset'] is not None
+    state['twitch']['live']=False
+    api['audience_action']({'action':'marker'})
+    assert state['markers'][-1]['offset'] is None
+    restored=runpy.run_path(str(path))
+    assert restored['state']['markers']==state['markers']
