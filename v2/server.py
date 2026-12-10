@@ -323,6 +323,26 @@ def audience_action(p):
     return {'ok':True}
 
 # Minimal RFC6455 client, restricted to configured OBS loopback and Twitch official host.
+class WebSocketClosed(OSError):
+    def __init__(self,payload):
+        self.code=int.from_bytes(payload[:2],'big') if len(payload)>=2 else None
+        super().__init__('Connexion fermée')
+
+class ObsAuthError(OSError):
+    pass
+
+obs_settings=threading.Condition(config_lock)
+obs_login_lock=threading.Lock()
+obs_revision=0
+obs_rejection=None
+
+def retry_obs():
+    global obs_revision,obs_rejection
+    # Caller holds config_lock.
+    obs_revision+=1
+    obs_rejection=None
+    obs_settings.notify_all()
+
 class WS:
     def __init__(self,host,port,path='/',secure=False):
         self.sk=socket.create_connection((host,port),timeout=7)
@@ -360,13 +380,26 @@ class WS:
             data=self.read(n)
             if mask:data=bytes(x^mask[i%4] for i,x in enumerate(data))
             op=a&15
-            if op==8:raise OSError('Connexion fermée')
+            if op==8:raise WebSocketClosed(data)
             if op==9:self.send(data,10);continue
             if op==10:continue
             parts.append(data)
             if a&128:return json.loads(b''.join(parts))
 def obs_connect():
-    with config_lock: port=config['obsPort'];password=config['obsPassword']
+    global obs_rejection
+    with obs_login_lock:
+        with config_lock:
+            if obs_rejection:
+                raise ObsAuthError(obs_rejection)
+            port,password,revision=config['obsPort'],config['obsPassword'],obs_revision
+        try:
+            return obs_identify(port,password)
+        except ObsAuthError as exc:
+            with config_lock:
+                if revision==obs_revision:obs_rejection=str(exc)
+            raise
+
+def obs_identify(port,password):
     ws=WS('127.0.0.1',port)
     try:
         hello=ws.recv()
@@ -374,10 +407,17 @@ def obs_connect():
         ident={'rpcVersion':1,'eventSubscriptions':0}
         auth=hello['d'].get('authentication')
         if auth:
+            if not password:raise ObsAuthError('OBS demande un mot de passe. Copie-le depuis OBS dans Connexions, puis enregistre.')
             secret=base64.b64encode(hashlib.sha256((password+auth['salt']).encode()).digest()).decode()
             ident['authentication']=base64.b64encode(hashlib.sha256((secret+auth['challenge']).encode()).digest()).decode()
         ws.send({'op':1,'d':ident})
-        if ws.recv().get('op')!=2:raise OSError('Authentification OBS refusée')
+        try:
+            identified=ws.recv()
+        except WebSocketClosed as exc:
+            if exc.code==4009:
+                raise ObsAuthError('OBS a refusé le mot de passe. Vérifie le port et le mot de passe dans Connexions, puis enregistre.') from exc
+            raise
+        if identified.get('op')!=2:raise OSError('Réponse OBS inattendue')
         return ws
     except Exception:
         ws.close()
@@ -435,6 +475,10 @@ def obs_monitor():
                 time.sleep(.65)
                 with config_lock:
                     if connection!=(config['obsPort'],config['obsPassword']): break
+        except ObsAuthError as exc:
+            with lock:state['obs']={'connected':False,'authError':str(exc)}
+            with obs_settings:
+                obs_settings.wait_for(lambda:obs_rejection is None)
         except (OSError,ValueError,KeyError):
             with lock: state['obs']={'connected':False}
             time.sleep(2)
@@ -444,6 +488,9 @@ def obs_monitor():
 def obs_action(p):
     op=p.get('action')
     if op=='inspect':
+        if p.get('retry') is True:
+            with obs_settings:
+                if obs_rejection:retry_obs()
         ws=obs_connect()
         try: return obs_snapshot(ws)
         finally: ws.close()
@@ -589,7 +636,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path=self.path.split('?')[0]
         if path=='/api/info':
-            self.send_data({'address':'http://'+lan_address()+':8765','version':'3.2.0'})
+            with config_lock: port=config['obsPort']
+            self.send_data({'address':'http://'+lan_address()+':8765','version':'3.2.1','obsPort':port})
         elif path=='/api/state':
             with lock:
                 expire_round()
@@ -639,6 +687,7 @@ class Handler(BaseHTTPRequestHandler):
                     config.update(p)
                     if 'token' in p or 'clientId' in p:config.update({'refreshToken':'','expiresAt':0})
                     save_config()
+                    if 'obsPort' in p or 'obsPassword' in p:retry_obs()
                 return self.send_data({'ok':True})
             for k,v in p.items():
                 if k=='scene' and v in SCENES: continue

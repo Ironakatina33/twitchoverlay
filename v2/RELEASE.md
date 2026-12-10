@@ -1,8 +1,5 @@
-Trois mini-jeux pour le chat, disponibles dans **Public & stats → Jeux du chat** sur PC et téléphone.
-- **Boss du chat** — tapez `!attaque` pour faire tomber ensemble les 100 PV du boss.
-- **Nombre mystère** — proposez un nombre avec `!nombre 42`. La fourchette se resserre à chaque proposition valide.
-- **Lettres mêlées** — trouvez le mot mélangé avec `!mot réponse`.
+Correctif des notifications d’authentification OBS en boucle.
 
-Chaque manche dure jusqu’à 90 secondes. Les consignes, le chrono et les résultats apparaissent sur la TV et l’overlay OBS lorsque leurs effets sont activés. Un essai local permet de répéter sur la TV sans publier sur Twitch.
-
-La connexion au chat existante suffit pour recevoir les commandes. Pour publier les règles depuis le compte de la chaîne, cochez l’autorisation d’écriture dans Connexions et reconnectez Twitch. Le bouton d’annonce envoie les règles à votre demande.
+- IronControl suspend la connexion automatique si OBS refuse le mot de passe. En l’absence de mot de passe enregistré, la régie attend la configuration avant d’envoyer une identification à un serveur protégé.
+- Connexions affiche le port OBS enregistré et indique comment corriger le refus. Enregistrer les paramètres ou tester explicitement permet de réessayer.
+- Si OBS est simplement fermé, la reconnexion automatique reste active.

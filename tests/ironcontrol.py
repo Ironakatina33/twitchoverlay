@@ -92,3 +92,34 @@ with tempfile.TemporaryDirectory() as tmp:
     try:api['announce_game'](game['id'])
     except ValueError:pass
     assert len(calls)==1
+
+    # OBS rejects Identify with a close frame (4009). Only a deliberate retry
+    # or a settings save may submit another Identify with the same credentials.
+    import struct
+    from unittest.mock import patch
+    class ObsPeer:
+        attempts=0
+        def __init__(self,host,port):
+            self.hello=True
+        def recv(self):
+            if self.hello:
+                self.hello=False
+                return {'op':0,'d':{'authentication':{'salt':'salt','challenge':'challenge'}}}
+            raise api['WebSocketClosed'](struct.pack('!H',4009))
+        def send(self,data):
+            ObsPeer.attempts+=1
+        def close(self):pass
+    api['config']['obsPassword']=''
+    with patch.dict(api['obs_connect'].__globals__,WS=ObsPeer):
+        for password,expected in [('',0),('incorrect',1)]:
+            with api['obs_settings']:
+                api['config']['obsPassword']=password
+                api['retry_obs']()
+            for _ in range(3):
+                try:api['obs_connect']()
+                except api['ObsAuthError']:pass
+                else:raise AssertionError('Expected an authentication refusal')
+            assert ObsPeer.attempts==expected
+        try:api['obs_action']({'action':'inspect','retry':True})
+        except api['ObsAuthError']:pass
+        assert ObsPeer.attempts==2
