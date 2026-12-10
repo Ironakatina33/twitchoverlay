@@ -1,5 +1,6 @@
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
+import re, unicodedata
 import json, secrets, threading, hmac, time, socket, hashlib, base64, struct, ssl
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -86,7 +87,7 @@ def lan_address():
     except OSError: return 'localhost'
 def persist():
     tmp=STATEFILE.with_suffix('.tmp')
-    tmp.write_text(json.dumps({k:v for k,v in state.items() if k not in ('obs','twitch','event','messages')},ensure_ascii=False),encoding='utf-8')
+    tmp.write_text(json.dumps({k:v for k,v in state.items() if k not in ('obs','twitch','event','messages','vote')},ensure_ascii=False),encoding='utf-8')
     tmp.replace(STATEFILE)
 def event(text,kind='info'):
     item={'text':text[:300],'kind':kind,'time':int(time.time()*1000)}
@@ -97,6 +98,94 @@ try: state.update(json.loads(STATEFILE.read_text()))
 except (OSError,ValueError): pass
 state['obs']={};state['twitch']={};state['event']=None
 lock=threading.Lock()
+state.update(messages=[],vote=None)
+state.setdefault('tvChat',True)
+state.setdefault('autoScenes',True)
+voters={}
+last_applause=0
+ALIASES={
+    'intro':('intro','starting soon','starting','demarrage','debut','attente','countdown'),
+    'chat':('just chatting','chatting','discussion','bavardage','talk','chat'),
+    'game':('gameplay','gaming','game','jeu','capture jeu'),
+    'gamechat':('game chat','jeu discussion','jeu chat','gameplay chat'),
+    'react':('react','reaction'), 'pause':('pause','brb','be right back','entracte'),
+    'clips':('clips','highlights','replay'), 'end':('fin','ending','outro','aftershow'),
+    'black':('noir','black','blackout')
+}
+def words(name):
+    plain=unicodedata.normalize('NFKD',name.casefold())
+    return re.findall(r'[a-z0-9]+',''.join(c for c in plain if not unicodedata.combining(c)))
+
+def scene_links(names,manual,automatic):
+    links={k:v for k,v in manual.items() if v in names}
+    if not automatic: return links
+    choices={}
+    for name in names:
+        if name in links.values(): continue
+        tokens=set(words(name))
+        matches=[]
+        for key,aliases in ALIASES.items():
+            score=max((len(alias.split()) for alias in aliases if set(alias.split())<=tokens),default=0)
+            if score: matches.append((score,key))
+        matches.sort(reverse=True)
+        if matches and (len(matches)==1 or matches[0][0]>matches[1][0]):
+            score,key=matches[0]
+            choices.setdefault(key,[]).append((score,name))
+    for key,candidates in choices.items():
+        candidates.sort(reverse=True)
+        if key not in links and (len(candidates)==1 or candidates[0][0]>candidates[1][0]):
+            links[key]=candidates[0][1]
+    return links
+
+def sample_stream(live,channel):
+    if not live: return
+    session=state.get('session',{})
+    if session.get('id')!=live['id']:
+        session={'id':live['id'],'channel':channel,'start':live['started_at'],'samples':0,'sum':0,'peak':0,'messages':0,'trend':[]}
+        state['session']=session
+    viewers=live.get('viewer_count',0)
+    session['samples']+=1
+    session['sum']+=viewers
+    session['peak']=max(session['peak'],viewers)
+    session['trend']=(session['trend']+[viewers])[-60:]
+    persist()
+
+def chat_message(e,mid):
+    global last_applause
+    text=str(e.get('message',{}).get('text',''))[:300]
+    message={'id':mid,'name':str(e.get('chatter_user_name',''))[:100],'text':text,'time':int(time.time()*1000)}
+    state['messages']=(state['messages']+[message])[-30:]
+    if state.get('session') and state['twitch'].get('live'):
+        state['session']['messages']+=1
+    if text.strip().casefold()=='!gg' and time.monotonic()-last_applause>=10:
+        last_applause=time.monotonic()
+        event('GG de '+message['name']+' !','applause')
+    vote=state['vote']
+    user=e.get('chatter_user_id')
+    if vote and vote['open'] and user and text.strip() in ('1','2'):
+        choice=int(text.strip())-1
+        if user in voters:vote['counts'][voters[user]]-=1
+        vote['counts'][choice]+=1
+        voters[user]=choice
+
+def audience_action(p):
+    op=p.get('action')
+    if op=='open':
+        if state['vote'] and state['vote']['open']:raise ValueError()
+        fields=[p.get(k) for k in ('question','a','b')]
+        if any(not isinstance(v,str) or not v.strip() or len(v)>100 for v in fields):raise ValueError()
+        voters.clear()
+        state['vote']={'question':fields[0].strip(),'options':[v.strip() for v in fields[1:]],'counts':[0,0],'open':True}
+    elif op=='close' and state['vote']:state['vote']['open']=False
+    elif op=='clear':
+        state['vote']=None
+        voters.clear()
+    elif op=='testChat':
+        msg={'id':secrets.token_hex(8),'name':'Test régie','text':'Salut le stream 👋','time':int(time.time()*1000)}
+        state['messages']=(state['messages']+[msg])[-30:]
+    else: raise ValueError()
+    return {'ok':True}
+
 # Minimal RFC6455 client, restricted to configured OBS loopback and Twitch official host.
 class WS:
     def __init__(self,host,port,path='/',secure=False):
@@ -193,9 +282,20 @@ def obs_monitor():
         try:
             with config_lock: connection=(config['obsPort'],config['obsPassword'])
             ws=obs_connect()
+            previous=None
             while True:
                 result=obs_snapshot(ws)
-                with lock: state['obs']=result
+                with lock:
+                    links=scene_links(result['scenes'],state['sceneMap'],state['autoScenes'])
+                    result['links']=links
+                    key=(result['current'],tuple(links.items()),state['autoScenes'])
+                    if state['autoScenes'] and previous!=key:
+                        linked=[k for k,v in links.items() if v==result['current']]
+                        if len(linked)==1 and state['scene']!=linked[0]:
+                            state['scene']=linked[0]
+                            persist()
+                    previous=key
+                    state['obs']=result
                 time.sleep(.65)
                 with config_lock:
                     if connection!=(config['obsPort'],config['obsPassword']): break
@@ -260,6 +360,7 @@ def twitch_refresh():
                 recommendations.append({'name':x['user_name'],'login':x['user_login'],'title':x['title'],'game':x['game_name'],'thumbnail':x['thumbnail_url'].replace('{width}','320').replace('{height}','180'),'viewers':x['viewer_count']})
         except Exception:pass
     with lock:state['twitch']={'connected':True,'channel':channel,'id':uid,'live':bool(live),'viewers':live.get('viewer_count',0),'title':live.get('title',''),'game':live.get('game_name',''),'clips':items,'recommended':recommendations,'eventsub':state.get('twitch',{}).get('eventsub',[])}
+    with lock: sample_stream(live,channel)
     return uid
 def twitch_loop():
     last_follows=None
@@ -326,7 +427,7 @@ def eventsub_loop():
                 e=msg['payload']['event'];kind=meta.get('subscription_type','')
                 if kind=='channel.chat.message':
                     with lock:
-                        state['messages']=(state.get('messages',[])+[{'name':str(e.get('chatter_user_name',''))[:100],'text':str(e.get('message',{}).get('text',''))[:300]}])[-20:]
+                        chat_message(e,mid)
                     continue
                 name=e.get('user_name') or e.get('from_broadcaster_user_name') or 'Quelqu’un'
                 label={'channel.follow':'Nouveau follow','channel.subscribe':'Nouvel abonnement','channel.subscription.message':'Réabonnement','channel.subscription.gift':'Abonnements offerts','channel.cheer':'Bits','channel.raid':'Raid','channel.channel_points_custom_reward_redemption.add':'Récompense : '+str(e.get('reward',{}).get('title',''))}.get(kind,kind)
@@ -352,14 +453,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path=self.path.split('?')[0]
         if path=='/api/info':
-            self.send_data({'address':'http://'+lan_address()+':8765','version':'2.7'})
+            self.send_data({'address':'http://'+lan_address()+':8765','version':'3.0.0'})
         elif path=='/api/state':
             with lock: self.send_data(state)
         elif path in ('/','/index.html'):
             self.send_data((ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
         else: self.send_data({'error':'Not found'},code=404)
     def do_POST(self):
-        if self.path not in ('/api/state','/api/obs','/api/config','/api/twitch/device'): return self.send_data({},code=404)
+        if self.path not in ('/api/state','/api/obs','/api/config','/api/twitch/device','/api/audience'): return self.send_data({},code=404)
         auth=authorize(self.client_address[0],self.headers.get('X-Iron-Key',''))
         if auth!=200: return self.send_data({'error':'Too many attempts' if auth==429 else 'Unauthorized'},code=auth)
         try:
@@ -367,6 +468,9 @@ class Handler(BaseHTTPRequestHandler):
             if not 0<n<=32768: raise ValueError()
             p=json.loads(self.rfile.read(n))
             if not isinstance(p,dict): raise ValueError()
+            if self.path=='/api/audience':
+                with lock: result=audience_action(p)
+                return self.send_data(result)
             if self.path=='/api/obs':
                 try:
                     result=obs_action(p)
@@ -396,7 +500,7 @@ class Handler(BaseHTTPRequestHandler):
                 if k=='tv' and v in TV_MODES: continue
                 if k in ('name','tagline','mic','camera') and isinstance(v,str) and len(v)<=200: continue
                 if k=='accent' and isinstance(v,str) and len(v)==7 and v[0]=='#' and all(c in '0123456789abcdefABCDEF' for c in v[1:]): continue
-                if k in ('alerts','tvfx','clock','autoClips') and type(v)==bool: continue
+                if k in ('alerts','tvfx','clock','autoClips','tvChat','autoScenes') and type(v)==bool: continue
                 if k=='countdown' and type(v)==int and 0<=v<=9999999999999: continue
                 if k=='sceneMap' and isinstance(v,dict) and all(a in SCENES and isinstance(b,str) and len(b)<=200 for a,b in v.items()):continue
                 if k=='game' and isinstance(v,str) and len(v)<=200: continue

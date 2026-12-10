@@ -10,8 +10,9 @@ def main():
     bundle=pathlib.Path(getattr(sys,'_MEIPASS',pathlib.Path(__file__).parent))
     for name in ('index.html','server.py','update.py'):
         if not (root/name).exists(): shutil.copyfile(bundle/name,root/name)
-    try: execute('update.py')
-    except (Exception,SystemExit) as exc: print('Mise a jour ignoree:',exc)
+    if not os.environ.get('IRONCONTROL_OFFLINE'):
+        try: execute('update.py')
+        except (Exception,SystemExit) as exc: print('Mise a jour ignoree:',exc)
     def open_browser():
         for _ in range(50):
             try:
