@@ -33,7 +33,7 @@ TV_MODES=('auto','identity','game','clips','end','black')
 state={'scene':'intro','game':'','clips':[],'channels':[],'clip':0,'event':None,'tv':'auto','tvclip':0,'name':'IRONAKATINA','tagline':'Le signal t’appartient','accent':'#70acff','countdown':0,'alerts':True,'tvfx':True,'history':[],'twitch':{},'obs':{},'sceneMap':{},'mic':'','camera':'','clock':True,'autoClips':True}
 CONFIGFILE=ROOT/'.iron-integrations.json'
 config={'obsPort':4455,'obsPassword':'','clientId':'','token':'','channel':'ironakatina','refreshToken':'','expiresAt':0}
-try: config.update(json.loads(CONFIGFILE.read_text()))
+try: config.update(json.loads(CONFIGFILE.read_text(encoding='utf-8')))
 except (OSError,ValueError): pass
 config_lock=threading.Lock()
 oauth_lock=threading.Lock()
@@ -95,7 +95,7 @@ def event(text,kind='info'):
     state['event']=item
     state['history']=(state.get('history',[])+[item])[-40:]
 
-try: state.update(json.loads(STATEFILE.read_text()))
+try: state.update(json.loads(STATEFILE.read_text(encoding='utf-8')))
 except (OSError,ValueError): pass
 state['obs']={};state['twitch']={};state['event']=None
 lock=threading.Lock()
@@ -473,7 +473,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path=self.path.split('?')[0]
         if path=='/api/info':
-            self.send_data({'address':'http://'+lan_address()+':8765','version':'3.1.0'})
+            self.send_data({'address':'http://'+lan_address()+':8765','version':'3.1.1'})
         elif path=='/api/state':
             with lock: self.send_data(state)
         elif path in ('/','/index.html'):
